@@ -3,8 +3,9 @@
 Local Voice is an Android-only, local-first dictation app. It keeps the active keyboard and adds a movable microphone through an `AccessibilityService` overlay.
 
 [Privacy policy, terms and data deletion](https://majkey25.github.io/local-voice-android/)
-are linked from every app screen. Version 0.4.2 bounds model downloads and asks
-before copying a dictation result to the system clipboard.
+are linked from every app screen. If you cancel dictation while the app processes
+the recording, it discards the result. In Voice Lab, leaving the screen or
+withdrawing consent cancels the recording and keeps any previous sample.
 
 ## Install the APK
 
