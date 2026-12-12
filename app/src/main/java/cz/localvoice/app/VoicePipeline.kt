@@ -25,9 +25,12 @@ import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -44,72 +47,95 @@ class AudioCapture internal constructor(
         AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL, ENCODING)
     })
 
-    private val running = AtomicBoolean(false)
-    private val chunks = mutableListOf<ShortArray>()
-    private var recorder: AudioRecord? = null
-    private var captureJob: Job? = null
-    private var captureError: String? = null
+    private class Recording(val recorder: AudioRecord) {
+        val running = AtomicBoolean(true)
+        val chunks = mutableListOf<ShortArray>()
+        var readFailed = false
+        lateinit var job: Job
+
+        fun stop() {
+            running.set(false)
+            runCatching { recorder.stop() }
+        }
+    }
+
+    private var recording: Recording? = null
 
     init {
         require(maxDurationSeconds in 1..120) { "Recording limit must be between 1 and 120 seconds" }
     }
 
-    val isRunning: Boolean get() = running.get()
+    @get:Synchronized
+    val isRunning: Boolean get() = recording?.running?.get() == true
 
-    fun start(context: Context, scope: CoroutineScope, onLimit: () -> Unit) {
-        check(running.compareAndSet(false, true)) { "Recording is already active" }
+    @Synchronized
+    fun start(context: Context, scope: CoroutineScope, onAutoStop: () -> Unit) {
+        check(recording == null) { "Recording is already active" }
+        scope.ensureActive()
+        check(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED,
+        ) { "Microphone permission is not granted" }
+        val minBuffer = minBufferSize()
+        check(minBuffer > 0) { "No usable microphone configuration" }
+        val audioRecord = AudioRecord(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            SAMPLE_RATE,
+            CHANNEL,
+            ENCODING,
+            max(minBuffer * 2, 16_000),
+        )
+        val current = Recording(audioRecord)
         try {
-            check(
-                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                    PackageManager.PERMISSION_GRANTED,
-            ) { "Microphone permission is not granted" }
-            chunks.clear()
-            captureError = null
-            val minBuffer = minBufferSize()
-            check(minBuffer > 0) { "No usable microphone configuration" }
-            val audioRecord = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE,
-                CHANNEL,
-                ENCODING,
-                max(minBuffer * 2, 16_000),
-            )
-            recorder = audioRecord
             check(audioRecord.state == AudioRecord.STATE_INITIALIZED) { "Microphone initialization failed" }
             audioRecord.startRecording()
-            captureJob = scope.launch(Dispatchers.IO) {
+            current.job = scope.launch(Dispatchers.IO) {
                 val buffer = ShortArray(max(minBuffer / 2, 4_096))
+                val maxSamples = SAMPLE_RATE * maxDurationSeconds
                 var samples = 0
-                while (running.get()) {
-                    val read = audioRecord.read(buffer, 0, buffer.size)
+                while (samples < maxSamples && current.running.get()) {
+                    val read = try {
+                        audioRecord.read(buffer, 0, buffer.size)
+                    } catch (_: Exception) {
+                        AudioRecord.ERROR
+                    }
+                    ensureActive()
                     if (read <= 0) {
-                        if (running.get()) captureError = "Microphone read failed: $read"
+                        // An explicit stop can unblock a pending read with no more samples.
+                        current.readFailed = read < 0 || current.running.get()
                         break
                     }
-                    val accepted = min(read, AudioCapture.SAMPLE_RATE * maxDurationSeconds - samples)
-                    chunks += buffer.copyOf(accepted)
+                    val accepted = min(read, maxSamples - samples)
+                    current.chunks += buffer.copyOf(accepted)
                     samples += accepted
-                    if (samples >= AudioCapture.SAMPLE_RATE * maxDurationSeconds) {
-                        running.set(false)
-                        launch(Dispatchers.Main) { onLimit() }
-                    }
+                }
+                if (current.running.getAndSet(false)) {
+                    launch(Dispatchers.Main) { onAutoStop() }
                 }
             }
+            recording = current
+            current.job.invokeOnCompletion { cause ->
+                if (cause != null) releaseIfCurrent(current)
+            }
         } catch (error: Throwable) {
-            cancel()
+            runCatching { audioRecord.release() }.onFailure(error::addSuppressed)
             throw error
         }
     }
 
     suspend fun stop(): FloatArray {
-        check(recorder != null) { "Recording is not active" }
-        running.set(false)
-        runCatching { recorder?.stop() }
-        captureJob?.join()
-        recorder?.release()
-        recorder = null
-        captureJob = null
-        captureError?.let { error(it) }
+        val current = synchronized(this) {
+            checkNotNull(recording) { "Recording is not active" }.also { it.stop() }
+        }
+        val wasCurrent: Boolean
+        try {
+            current.job.join()
+        } finally {
+            wasCurrent = releaseIfCurrent(current)
+        }
+        if (!wasCurrent || current.job.isCancelled) throw CancellationException("Recording cancelled")
+        check(!current.readFailed) { "Recording was interrupted. Please try again." }
+        val chunks = current.chunks
         val sampleCount = chunks.sumOf { it.size }
         check(sampleCount > SAMPLE_RATE / 4) { "No speech audio captured" }
         val output = FloatArray(sampleCount)
@@ -117,18 +143,24 @@ class AudioCapture internal constructor(
         chunks.forEach { chunk ->
             chunk.forEach { output[offset++] = it / 32_768f }
         }
-        chunks.clear()
         return output
     }
 
+    @Synchronized
     fun cancel() {
-        running.set(false)
-        runCatching { recorder?.stop() }
-        recorder?.release()
-        recorder = null
-        captureJob?.cancel()
-        captureJob = null
-        chunks.clear()
+        val current = recording ?: return
+        current.stop()
+        releaseIfCurrent(current)
+    }
+
+    @Synchronized
+    private fun releaseIfCurrent(current: Recording): Boolean {
+        if (recording !== current) return false
+        recording = null
+        current.job.cancel()
+        // A cancelled coroutine may still be inside AudioRecord.read().
+        current.job.invokeOnCompletion { current.recorder.release() }
+        return true
     }
 
     companion object {
@@ -138,7 +170,7 @@ class AudioCapture internal constructor(
     }
 }
 
-class WhisperEngine(context: Context, language: String = UserSettings.load(context).locale.language) : AutoCloseable {
+class WhisperEngine(context: Context, val language: String = UserSettings.load(context).locale.language) : AutoCloseable {
     private val recognizer: OfflineRecognizer
 
     init {
@@ -160,12 +192,15 @@ class WhisperEngine(context: Context, language: String = UserSettings.load(conte
         recognizer = OfflineRecognizer(config = config)
     }
 
-    fun transcribe(samples: FloatArray): String {
+    suspend fun transcribe(samples: FloatArray): String {
+        val context = currentCoroutineContext()
         val text = AudioChunks.ranges(samples.size, MAX_WHISPER_SAMPLES).joinToString(" ") { range ->
+            context.ensureActive()
             val stream = recognizer.createStream()
             try {
                 stream.acceptWaveform(samples.copyOfRange(range.first, range.last + 1), AudioCapture.SAMPLE_RATE)
                 recognizer.decode(stream)
+                context.ensureActive()
                 recognizer.getResult(stream).text.trim()
             } finally {
                 stream.release()
@@ -215,7 +250,7 @@ internal fun <T : AutoCloseable> initializeSemanticEngine(
     return try {
         start(primary)
     } catch (error: Throwable) {
-        if (cpuOnly || !hasCpuCapacity()) throw error
+        if (error is CancellationException || cpuOnly || !hasCpuCapacity()) throw error
         start(create(true))
     }
 }
@@ -257,26 +292,32 @@ class SemanticEngine(private val context: Context) : AutoCloseable {
             try {
                 send(conversationConfig, request, selection.isNotEmpty())
             } catch (error: LiteRtLmJniException) {
+                ensureActive()
                 if (cpuOnly || !hasCpuCapacity(context)) throw error
-                engine?.close()
-                engine = null
+                close()
                 cpuOnly = true
                 send(conversationConfig, request, selection.isNotEmpty())
             }
         }
 
-    private fun send(config: ConversationConfig, request: String, hasSelection: Boolean): EditPlan =
-        getEngine().createConversation(config).use { conversation ->
+    private suspend fun send(config: ConversationConfig, request: String, hasSelection: Boolean): EditPlan {
+        val activeEngine = getEngine()
+        currentCoroutineContext().ensureActive()
+        return activeEngine.createConversation(config).use { conversation ->
+            currentCoroutineContext().ensureActive()
             EditPlan.parse(conversation.sendMessage(request).text(), hasSelection)
         }
+    }
 
-    private fun getEngine(): Engine {
+    private suspend fun getEngine(): Engine {
         engine?.let { return it }
+        val jobContext = currentCoroutineContext()
         val modelPath = ModelPack.file(context, "semantic-qwen3-0.6b.litertlm").path
         engine = initializeSemanticEngine(
             cpuOnly = cpuOnly,
             hasCpuCapacity = { hasCpuCapacity(context) },
             create = { useCpu ->
+                jobContext.ensureActive()
                 cpuOnly = useCpu
                 Engine(
                     EngineConfig(
@@ -292,8 +333,9 @@ class SemanticEngine(private val context: Context) : AutoCloseable {
     }
 
     override fun close() {
-        engine?.close()
+        val previous = engine
         engine = null
+        previous?.close()
     }
 
     private fun Message.text(): String = contents.contents

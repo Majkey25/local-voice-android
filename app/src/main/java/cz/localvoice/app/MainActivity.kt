@@ -56,8 +56,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.InputStreamReader
@@ -82,14 +87,13 @@ class MainActivity : ComponentActivity() {
     private var accessibilityEnabled by mutableStateOf(false)
     private var downloadError by mutableStateOf<String?>(null)
     private var documentError by mutableStateOf<String?>(null)
-    private var voiceRecording by mutableStateOf(false)
+    private var voiceRecording by mutableStateOf<AudioCapture?>(null)
+    private var voiceSave: Job? = null
     private var voiceDataBusy by mutableStateOf(false)
     private var voiceReferenceReady by mutableStateOf(false)
     private var voiceError by mutableStateOf<String?>(null)
-    private val voiceCapture = AudioCapture(maxDurationSeconds = 30)
-    private val calibrationCapture = AudioCapture(maxDurationSeconds = 120)
-    private var calibrationRecording by mutableStateOf(false)
-    private var calibrationProcessing by mutableStateOf(false)
+    private var calibrationCapture by mutableStateOf<AudioCapture?>(null)
+    private var calibrationAnalysis by mutableStateOf<Job?>(null)
     private var calibrationReport by mutableStateOf<CalibrationReport?>(null)
     private var calibrationError by mutableStateOf<String?>(null)
     private var tts: TtsSpeaker? = null
@@ -97,7 +101,7 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
-    ) { granted -> microphoneGranted = granted }
+    ) { granted -> updateMicrophonePermission(granted) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -143,18 +147,34 @@ class MainActivity : ComponentActivity() {
         refreshState()
     }
 
+    override fun onStop() {
+        cancelCalibration()
+        cancelVoiceRecording()
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        voiceCapture.cancel()
-        calibrationCapture.cancel()
+        cancelCalibration()
         mediaPlayer?.release()
         tts?.close()
         super.onDestroy()
     }
 
+    private fun updateMicrophonePermission(
+        granted: Boolean = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED,
+    ): Boolean {
+        microphoneGranted = granted
+        if (!granted) {
+            cancelCalibration()
+            cancelVoiceRecording()
+        }
+        return granted
+    }
+
     private fun refreshState() {
         modelReady = ModelPack.isReady(this)
-        microphoneGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
+        updateMicrophonePermission()
         val manager = getSystemService(ACCESSIBILITY_SERVICE) as AccessibilityManager
         val component = ComponentName(this, VoiceAccessibilityService::class.java)
         accessibilityEnabled = manager
@@ -625,19 +645,21 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun CalibrationScreen() {
         val language = Locale.forLanguageTag(selectedLanguageTag).language
+        val capture = calibrationCapture
+        val processing = calibrationAnalysis != null
         val report = calibrationReport
         AppPage("CALIBRATION • ${language.uppercase()}", "Teach Local Voice your speech") {
             Text("Read for about 1–2 minutes. Audio stays in RAM. Local Whisper transcribes it and asks you to confirm specific substitutions.")
             Text(UserSettings.calibrationPrompt(language), modifier = Modifier.background(Color.White).padding(12.dp))
             PrimaryButton(
                 label = when {
-                    calibrationProcessing -> "Analyzing locally…"
-                    calibrationRecording -> "Stop and analyze"
+                    processing -> "Analyzing locally…"
+                    capture != null -> "Stop and analyze"
                     else -> "Start calibration"
                 },
-                enabled = !calibrationProcessing && microphoneGranted && modelReady,
+                enabled = !processing && microphoneGranted && modelReady,
             ) {
-                if (calibrationRecording) stopCalibration() else startCalibration()
+                if (capture != null) stopCalibration(capture) else startCalibration()
             }
             if (!modelReady) ErrorText("Download the Offline Pack first.")
             if (!microphoneGranted) ErrorText("Microphone permission is required for calibration.")
@@ -661,8 +683,7 @@ class MainActivity : ComponentActivity() {
             }
             OutlinedButton(
                 onClick = {
-                    if (calibrationRecording) calibrationCapture.cancel()
-                    calibrationRecording = false
+                    cancelCalibration()
                     screen = AppScreen.SETTINGS
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -674,6 +695,14 @@ class MainActivity : ComponentActivity() {
     private fun VoiceLabScreen() {
         var consent by remember { mutableStateOf(VoiceConsent.OWN_VOICE) }
         var confirmed by remember { mutableStateOf(false) }
+        val recording = voiceRecording
+        fun selectConsent(value: VoiceConsent) {
+            if (value == consent) return
+            cancelVoiceRecording()
+            confirmed = false
+            consent = value
+        }
+
         val language = Locale.forLanguageTag(selectedLanguageTag).language
         AppPage("VOICE LAB • EXPERIMENT", "Create a voice reference") {
             Text("This does not train the full model. It stores 10–30 seconds of clean speech for possible future zero-shot cloning.")
@@ -682,16 +711,19 @@ class MainActivity : ComponentActivity() {
 
             FilterChip(
                 selected = consent == VoiceConsent.OWN_VOICE,
-                onClick = { consent = VoiceConsent.OWN_VOICE },
+                onClick = { selectConsent(VoiceConsent.OWN_VOICE) },
                 label = { Text("It is my voice") },
             )
             FilterChip(
                 selected = consent == VoiceConsent.EXPLICIT_PERMISSION,
-                onClick = { consent = VoiceConsent.EXPLICIT_PERMISSION },
+                onClick = { selectConsent(VoiceConsent.EXPLICIT_PERMISSION) },
                 label = { Text("I have explicit permission") },
             )
             Row(modifier = Modifier.fillMaxWidth()) {
-                Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
+                Checkbox(checked = confirmed, onCheckedChange = {
+                    confirmed = it
+                    if (!it) cancelVoiceRecording()
+                })
                 Text("I confirm that I may store and clone this voice.", modifier = Modifier.padding(top = 12.dp))
             }
 
@@ -702,10 +734,11 @@ class MainActivity : ComponentActivity() {
                 ) { Text("Allow microphone") }
             }
             PrimaryButton(
-                label = if (voiceRecording) "Stop and save" else "Record voice reference",
+                label = if (recording != null) "Stop and save" else "Record voice reference",
                 enabled = confirmed && microphoneGranted && !voiceDataBusy,
             ) {
-                if (voiceRecording) stopVoiceRecording(consent) else startVoiceRecording(consent)
+                if (!confirmed || !microphoneGranted || screen != AppScreen.VOICE_LAB) return@PrimaryButton
+                if (recording != null) stopVoiceRecording(recording, consent) else startVoiceRecording(consent)
             }
             voiceError?.let { ErrorText(it) }
             StatusLine("Local reference", voiceReferenceReady, if (voiceReferenceReady) "Saved" else "Missing")
@@ -729,7 +762,7 @@ class MainActivity : ComponentActivity() {
                             voiceDataBusy = false
                         }
                     },
-                    enabled = !voiceRecording && !voiceDataBusy,
+                    enabled = recording == null && !voiceDataBusy,
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Delete voice data") }
             }
@@ -744,10 +777,7 @@ class MainActivity : ComponentActivity() {
             )
             OutlinedButton(
                 onClick = {
-                    if (voiceRecording) {
-                        voiceCapture.cancel()
-                        voiceRecording = false
-                    }
+                    cancelVoiceRecording()
                     screen = AppScreen.HOME
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -785,40 +815,62 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startCalibration() {
+        if (screen != AppScreen.CALIBRATION || calibrationCapture != null || !microphoneGranted || !modelReady ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        ) return
         calibrationError = null
         calibrationReport = null
         runCatching {
-            calibrationCapture.start(this, lifecycleScope, ::stopCalibration)
-            calibrationRecording = true
+            val capture = AudioCapture(maxDurationSeconds = 120)
+            capture.start(this, lifecycleScope) { stopCalibration(capture) }
+            calibrationCapture = capture
         }.onFailure { calibrationError = it.message ?: "Calibration cannot start" }
     }
 
-    private fun stopCalibration() {
-        if (!calibrationRecording) return
-        calibrationRecording = false
-        calibrationProcessing = true
-        lifecycleScope.launch {
-            runCatching {
-                val samples = calibrationCapture.stop()
+    private fun cancelCalibration() {
+        val capture = calibrationCapture ?: return
+        calibrationCapture = null
+        calibrationAnalysis?.cancel()
+        calibrationAnalysis = null
+        capture.cancel()
+    }
+
+    private fun stopCalibration(capture: AudioCapture) {
+        if (calibrationCapture !== capture || calibrationAnalysis != null) return
+        if (!updateMicrophonePermission()) return
+        val language = Locale.forLanguageTag(selectedLanguageTag).language
+        val confirmedDictionary = dictionary
+        val analysis = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            val result = runCatching {
+                val samples = capture.stop()
+                if (!updateMicrophonePermission()) return@launch
                 require(samples.size >= AudioCapture.SAMPLE_RATE * 30) {
                     "Read for at least 30 seconds for reliable calibration"
                 }
-                val speech = SpeechGate().trim(samples, AudioCapture.SAMPLE_RATE)
                 withContext(Dispatchers.Default) {
-                    WhisperEngine(this@MainActivity, Locale.forLanguageTag(selectedLanguageTag).language).use { engine ->
+                    val speech = SpeechGate().trim(samples, AudioCapture.SAMPLE_RATE)
+                    ensureActive()
+                    WhisperEngine(this@MainActivity, language).use { engine ->
                         RecognitionCalibration.analyze(
-                            reference = UserSettings.calibrationPrompt(
-                                Locale.forLanguageTag(selectedLanguageTag).language,
-                            ),
+                            reference = UserSettings.calibrationPrompt(language),
                             transcript = engine.transcribe(speech),
-                            confirmedDictionary = dictionary,
+                            confirmedDictionary = confirmedDictionary,
                         )
                     }
                 }
-            }.onSuccess { calibrationReport = it }
-                .onFailure { calibrationError = it.message ?: "Calibration failed" }
-            calibrationProcessing = false
+            }
+            ensureActive()
+            if (calibrationCapture !== capture) return@launch
+            calibrationCapture = null
+            calibrationAnalysis = null
+            if (!updateMicrophonePermission()) return@launch
+            result.onSuccess { calibrationReport = it }.onFailure {
+                if (it is CancellationException) throw it
+                calibrationError = it.message ?: "Calibration failed"
+            }
         }
+        calibrationAnalysis = analysis
+        analysis.start()
     }
 
     private fun acceptCalibration(report: CalibrationReport) {
@@ -838,31 +890,41 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startVoiceRecording(consent: VoiceConsent) {
-        if (voiceDataBusy) return
+        if (voiceRecording != null || voiceDataBusy || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         voiceError = null
         runCatching {
-            voiceCapture.start(this, lifecycleScope) { stopVoiceRecording(consent) }
-            voiceRecording = true
+            val capture = AudioCapture(maxDurationSeconds = 30)
+            capture.start(this, lifecycleScope) { stopVoiceRecording(capture, consent) }
+            voiceRecording = capture
         }.onFailure { voiceError = it.message ?: "Recording cannot start" }
     }
 
-    private fun stopVoiceRecording(consent: VoiceConsent) {
-        if (!voiceRecording) return
-        voiceRecording = false
+    private fun cancelVoiceRecording() {
+        voiceRecording?.cancel()
+        voiceRecording = null
+        voiceSave?.cancel()
+    }
+
+    private fun stopVoiceRecording(capture: AudioCapture, consent: VoiceConsent) {
+        if (voiceRecording !== capture) return
+        voiceRecording = null
         voiceDataBusy = true
-        lifecycleScope.launch {
-            runCatching {
-                val samples = voiceCapture.stop()
-                withContext(Dispatchers.IO) {
-                    VoiceProfileStore.save(this@MainActivity, samples, consent)
-                }
-            }.onSuccess {
+        voiceSave = lifecycleScope.launch {
+            try {
+                val samples = capture.stop()
+                if (!updateMicrophonePermission()) return@launch
+                VoiceProfileStore.save(this@MainActivity, samples, consent)
                 voiceReferenceReady = true
                 toast("Voice reference saved locally")
-            }.onFailure {
-                voiceError = it.message ?: "Voice reference cannot be saved"
+            } catch (cancelled: CancellationException) {
+                voiceReferenceReady = VoiceProfileStore.referenceFile(this@MainActivity).isFile
+                throw cancelled
+            } catch (error: Exception) {
+                voiceError = error.message ?: "Voice reference cannot be saved"
+            } finally {
+                voiceDataBusy = false
+                voiceSave = null
             }
-            voiceDataBusy = false
         }
     }
 

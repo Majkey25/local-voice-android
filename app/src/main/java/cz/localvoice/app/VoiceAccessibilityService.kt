@@ -10,11 +10,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.PersistableBundle
 import android.provider.Settings
+import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -26,13 +26,19 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class VoiceAccessibilityService : AccessibilityService() {
@@ -53,8 +59,8 @@ class VoiceAccessibilityService : AccessibilityService() {
     private var copyDialog: AlertDialog? = null
     private var copyHideJob: Job? = null
     private var processingJob: Job? = null
+    private val engineLock = Mutex()
     private var whisper: WhisperEngine? = null
-    private var whisperLanguage: String? = null
     private var semantic: SemanticEngine? = null
     private var state = State.HIDDEN
     private var snapshot: FieldSnapshot? = null
@@ -83,14 +89,23 @@ class VoiceAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        dismissCopy()
-        detachOverlay()
-        hideUndo(clearSnapshot = true)
-        processingJob?.cancel()
-        capture.cancel()
-        whisper?.close()
-        semantic?.close()
+        onInterrupt()
         scope.cancel()
+        // Cancellation cannot stop a synchronous native call. Release off the main thread once it returns.
+        CoroutineScope(Dispatchers.Default).launch {
+            engineLock.withLock {
+                val engines = listOfNotNull(whisper, semantic)
+                whisper = null
+                semantic = null
+                for (engine in engines) {
+                    try {
+                        engine.close()
+                    } catch (_: RuntimeException) {
+                        Log.w("LocalVoice", "Could not release ${engine.javaClass.simpleName}")
+                    }
+                }
+            }
+        }
         super.onDestroy()
     }
 
@@ -205,55 +220,91 @@ class VoiceAccessibilityService : AccessibilityService() {
 
     private fun stopAndProcess() {
         if (state != State.LISTENING) return
+        processRecording(::transcribe)
+    }
+
+    private suspend fun transcribe(): String? {
+        val samples = capture.stop()
+        val speech = try {
+            speechGate.trim(samples, AudioCapture.SAMPLE_RATE)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        return recognize(speech)
+    }
+
+    internal suspend fun recognize(speech: FloatArray): String = withEngine {
+        getWhisper().transcribe(speech)
+    }
+
+    private suspend fun <T> withEngine(block: suspend () -> T): T =
+        withContext(Dispatchers.Default) {
+            engineLock.withLock {
+                ensureActive()
+                scope.ensureActive()
+                block()
+            }
+        }
+
+    internal fun processRecording(
+        transcribe: suspend () -> String?,
+        edit: suspend (String, String, UserProfile) -> EditPlan = { transcript, selection, profile ->
+            withEngine { getSemantic().edit(transcript, selection, profile) }
+        },
+    ) {
         setState(State.PROCESSING)
-        processingJob = scope.launch {
+        val job = scope.launch {
             try {
-                val samples = capture.stop()
-                val speech = try {
-                    speechGate.trim(samples, AudioCapture.SAMPLE_RATE)
-                } catch (_: IllegalArgumentException) {
+                val selection = snapshot?.selectedText.orEmpty()
+                val rawTranscript = transcribe()
+                ensureActive()
+                if (rawTranscript == null) {
                     toast(getString(R.string.no_speech_detected))
                     resetTargetState()
                     return@launch
                 }
-                val rawTranscript = withContext(Dispatchers.Default) {
-                    getWhisper().transcribe(speech)
-                }
-                val captured = snapshot
-                val selection = captured?.selectedText.orEmpty()
                 val profile = UserSettings.load(this@VoiceAccessibilityService)
                 val transcript = Personalization.applyDictionary(rawTranscript, profile.dictionary)
-                var usedFallback = false
                 val snippet = Personalization.expandSnippet(transcript, profile.snippets)
                 val plan = if (snippet != null) {
                     EditPlan.rawFallback(snippet, selection.isNotEmpty(), reason = "saved snippet")
                 } else if (profile.style == UserSettings.VERBATIM || profile.cleanup == CleanupLevel.RAW) {
                     EditPlan.rawFallback(transcript, selection.isNotEmpty(), reason = "verbatim mode")
                 } else {
-                    runCatching { getSemantic().edit(transcript, selection, profile) }
-                        .getOrElse {
-                            usedFallback = true
-                            EditPlan.rawFallback(
-                                transcript,
-                                selection.isNotEmpty(),
-                                reason = "semantic model unavailable",
-                            )
-                        }
+                    val result = runCatching { edit(transcript, selection, profile) }
+                    ensureActive()
+                    result.getOrElse {
+                        if (it is CancellationException) throw it
+                        val fallback = EditPlan.rawFallback(
+                            transcript,
+                            selection.isNotEmpty(),
+                            reason = "semantic model unavailable",
+                        )
+                        toast(getString(R.string.raw_fallback_used))
+                        fallback
+                    }
                 }
-                if (usedFallback) toast(getString(R.string.raw_fallback_used))
-                if (applyToFocusedField(captured, plan)) {
+                if (applyToFocusedField(snapshot, plan)) {
                     setState(State.READY)
                     showUndo()
                 } else {
                     resetTargetState()
                     offerCopy(plan.text)
                 }
+            } catch (error: CancellationException) {
+                if (isActive) resetTargetState()
+                throw error
             } catch (error: RuntimeException) {
+                ensureActive()
                 toast(error.message ?: "Dictation failed")
                 resetTargetState()
             } finally {
-                snapshot = null
+                if (isActive) snapshot = null
             }
+        }
+        processingJob = job
+        job.invokeOnCompletion {
+            if (processingJob === job) processingJob = null
         }
     }
 
@@ -285,20 +336,15 @@ class VoiceAccessibilityService : AccessibilityService() {
             )
         }
         if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)) return false
-        node.performAction(
-            AccessibilityNodeInfo.ACTION_SET_SELECTION,
-            Bundle().apply {
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, result.cursor)
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, result.cursor)
-            },
-        )
         val after = FieldSnapshot.from(
             facts.copy(
                 text = result.text,
                 selectionStart = result.cursor,
                 selectionEnd = result.cursor,
+                selectionReversed = false,
             ),
         )
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, after.facts.selectionArguments())
         undo = UndoSnapshot(after = after, before = captured)
         return true
     }
@@ -322,19 +368,7 @@ class VoiceAccessibilityService : AccessibilityService() {
         if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)) {
             toast("Undo failed")
         } else {
-            node.performAction(
-                AccessibilityNodeInfo.ACTION_SET_SELECTION,
-                Bundle().apply {
-                    putInt(
-                        AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT,
-                        saved.before.facts.selectionStart,
-                    )
-                    putInt(
-                        AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT,
-                        saved.before.facts.selectionEnd,
-                    )
-                },
-            )
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, saved.before.facts.selectionArguments())
         }
         hideUndo(clearSnapshot = true)
         resetTargetState()
@@ -346,44 +380,21 @@ class VoiceAccessibilityService : AccessibilityService() {
         .mapNotNull { it.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
         .firstOrNull { it.isEditable }
 
-    private fun AccessibilityNodeInfo.toFacts(): FieldFacts? {
-        val value = text?.toString().orEmpty()
-        if (value.length > MAX_FIELD_CHARS) return null
-        val start = textSelectionStart.takeIf { it >= 0 }?.coerceAtMost(value.length) ?: value.length
-        val end = textSelectionEnd.takeIf { it >= start }?.coerceAtMost(value.length) ?: start
-        val bounds = Rect().also(::getBoundsInScreen)
-        return FieldFacts(
-            packageName = packageName?.toString().orEmpty(),
-            windowId = windowId,
-            viewId = viewIdResourceName,
-            left = bounds.left,
-            top = bounds.top,
-            right = bounds.right,
-            bottom = bounds.bottom,
-            text = value,
-            selectionStart = start,
-            selectionEnd = end,
-            editable = isEditable,
-            enabled = isEnabled,
-            visible = isVisibleToUser,
-            password = isPassword,
-            inputType = inputType,
-        )
-    }
-
     private fun refreshTarget() {
         if (!UserSettings.accessibilityDisclosureAccepted(this)) {
-            if (state == State.LISTENING) capture.cancel()
-            snapshot = null
-            hideUndo(clearSnapshot = true)
-            hideCancel()
-            state = State.HIDDEN
-            detachOverlay()
+            onInterrupt()
             return
         }
         applyBubblePreferences()
         val facts = focusedEditable()?.toFacts()
         val supported = facts != null && FieldTargetPolicy.isSupported(facts, excludedPackages())
+        val target = snapshot
+        if (state == State.PROCESSING && target != null &&
+            (!supported || !FieldTargetPolicy.isFresh(target, facts))
+        ) {
+            // Once focus has moved, returning to the same draft must still require explicit Copy.
+            snapshot = null
+        }
         if (!supported) {
             if (state == State.LISTENING) {
                 capture.cancel()
@@ -492,17 +503,18 @@ class VoiceAccessibilityService : AccessibilityService() {
         .getStringSet(EXCLUDED_PACKAGES, emptySet())
         .orEmpty()
 
-    private fun getWhisper(): WhisperEngine {
+    private suspend fun getWhisper(): WhisperEngine {
         val language = UserSettings.load(this).locale.language
-        if (whisperLanguage != language) {
-            whisper?.close()
-            whisper = WhisperEngine(this, language)
-            whisperLanguage = language
+        whisper?.let { recognizer ->
+            if (recognizer.language == language) return recognizer
+            whisper = null
+            recognizer.close()
+            currentCoroutineContext().ensureActive()
         }
-        return requireNotNull(whisper)
+        return WhisperEngine(applicationContext, language).also { whisper = it }
     }
 
-    private fun getSemantic(): SemanticEngine = semantic ?: SemanticEngine(this).also { semantic = it }
+    private fun getSemantic(): SemanticEngine = semantic ?: SemanticEngine(applicationContext).also { semantic = it }
 
     private fun setState(value: State) {
         state = value

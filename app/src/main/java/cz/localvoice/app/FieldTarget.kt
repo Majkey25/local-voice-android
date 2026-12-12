@@ -1,6 +1,9 @@
 package cz.localvoice.app
 
+import android.graphics.Rect
+import android.os.Bundle
 import android.text.InputType
+import android.view.accessibility.AccessibilityNodeInfo
 
 data class FieldFacts(
     val packageName: String,
@@ -18,7 +21,42 @@ data class FieldFacts(
     val visible: Boolean,
     val password: Boolean,
     val inputType: Int,
+    // Direction matters for freshness. Android's set-selection action needs ordered bounds.
+    val selectionReversed: Boolean = false,
 )
+
+internal fun AccessibilityNodeInfo.toFacts(): FieldFacts? {
+    val value = if (isShowingHintText) "" else text?.toString().orEmpty()
+    if (value.length > MAX_FIELD_CHARS) return null
+    val anchor = textSelectionStart
+    val caret = textSelectionEnd
+    val useFieldEnd = value.isEmpty() || (anchor == -1 && caret == -1)
+    if (!useFieldEnd && (anchor !in 0..value.length || caret !in 0..value.length)) return null
+    val bounds = Rect().also(::getBoundsInScreen)
+    return FieldFacts(
+        packageName = packageName?.toString().orEmpty(),
+        windowId = windowId,
+        viewId = viewIdResourceName,
+        left = bounds.left,
+        top = bounds.top,
+        right = bounds.right,
+        bottom = bounds.bottom,
+        text = value,
+        selectionStart = if (useFieldEnd) value.length else minOf(anchor, caret),
+        selectionEnd = if (useFieldEnd) value.length else maxOf(anchor, caret),
+        selectionReversed = !useFieldEnd && anchor > caret,
+        editable = isEditable,
+        enabled = isEnabled,
+        visible = isVisibleToUser,
+        password = isPassword,
+        inputType = inputType,
+    )
+}
+
+internal fun FieldFacts.selectionArguments(): Bundle = Bundle().apply {
+    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, selectionStart)
+    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, selectionEnd)
+}
 
 data class FieldSnapshot(
     val facts: FieldFacts,

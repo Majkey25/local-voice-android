@@ -6,8 +6,21 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
 
 class SemanticInitializationTest {
+    @Test
+    fun `cancelled GPU initialization closes the engine without starting a CPU retry`() {
+        val created = mutableListOf<TestEngine>()
+        assertFailsWith<CancellationException> {
+            initializeSemanticEngine(false, { true }, { TestEngine(it).also(created::add) }) {
+                throw CancellationException()
+            }
+        }
+        assertEquals(listOf(false), created.map { it.cpu })
+        assertTrue(created.single().closed)
+    }
+
     @Test
     fun `GPU failure checks CPU capacity before construction and preserves raw fallback`() {
         val created = mutableListOf<TestEngine>()

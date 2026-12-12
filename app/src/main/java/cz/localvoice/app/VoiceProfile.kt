@@ -10,6 +10,9 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlin.math.abs
 import kotlin.math.sqrt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 enum class VoiceConsent(val value: String) {
     OWN_VOICE("own_voice"),
@@ -19,22 +22,31 @@ enum class VoiceConsent(val value: String) {
 object VoiceProfileStore {
     fun referenceFile(context: Context): File = File(context.filesDir, "voice_profiles/default/reference.wav")
 
-    fun save(context: Context, samples: FloatArray, consent: VoiceConsent) {
+    suspend fun save(context: Context, samples: FloatArray, consent: VoiceConsent) = withContext(Dispatchers.IO) {
         VoiceSampleValidator.validate(samples, AudioCapture.SAMPLE_RATE)
         val destination = referenceFile(context)
         val directory = requireNotNull(destination.parentFile)
         require(directory.isDirectory || directory.mkdirs()) { "Could not create voice profile directory" }
         val temporary = File(directory, "reference.wav.part")
-        WaveFile.write(temporary, samples, AudioCapture.SAMPLE_RATE)
-        runCatching {
-            Files.move(
-                temporary.toPath(),
-                destination.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-        }.getOrElse {
-            Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        ensureActive()
+        try {
+            WaveFile.write(temporary, samples, AudioCapture.SAMPLE_RATE)
+            // Consent can be withdrawn while the temporary WAV is being written.
+            ensureActive()
+            try {
+                Files.move(
+                    temporary.toPath(),
+                    destination.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: IOException) {
+                ensureActive()
+                Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (error: Throwable) {
+            runCatching { Files.deleteIfExists(temporary.toPath()) }.onFailure(error::addSuppressed)
+            throw error
         }
         context.getSharedPreferences(VoiceAccessibilityService.PREFERENCES, Context.MODE_PRIVATE).edit {
             putString("voice_consent", consent.value)

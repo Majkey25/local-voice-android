@@ -3,6 +3,7 @@ package cz.localvoice.app
 import android.Manifest
 import android.app.ActivityManager
 import android.media.AudioRecord
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -17,6 +18,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowAudioRecord
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
@@ -42,7 +44,8 @@ class AudioCaptureInitializationTest {
         val context = RuntimeEnvironment.getApplication()
         shadowOf(context).grantPermissions(Manifest.permission.RECORD_AUDIO)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        scope.cancel()
+        val input = PendingAudioRead(0)
+        input.install()
         var minBuffer = 0
         val capture = AudioCapture(120) { minBuffer }
         try {
@@ -56,12 +59,17 @@ class AudioCaptureInitializationTest {
             assertFailsWith<IllegalStateException> { capture.start(context, scope) {} }
             assertFalse(capture.isRunning)
             shadowOf(context).grantPermissions(Manifest.permission.RECORD_AUDIO)
+            val cancelled = CoroutineScope(SupervisorJob()).apply { cancel() }
+            assertFailsWith<CancellationException> { capture.start(context, cancelled) {} }
+            assertFalse(capture.isRunning)
             capture.start(context, scope) {}
             assertTrue(capture.isRunning)
             assertFailsWith<IllegalStateException> { capture.start(context, scope) {} }
         } finally {
             capture.cancel()
+            input.resume.countDown()
             scope.cancel()
+            ShadowAudioRecord.clearSource()
         }
         assertFalse(capture.isRunning)
     }
