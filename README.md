@@ -20,6 +20,22 @@ withdrawing consent cancels the recording and keeps any previous sample.
 
 Tap the floating **MIC** button to start and stop dictation. Drag the button to move it. Tap **↶** within eight seconds to undo the last insertion.
 
+## What happens when you release the microphone
+
+In push-to-talk mode, releasing the bubble starts processing. Keep the intended text field focused while recognition runs. Cancelling during processing discards the result.
+
+```mermaid
+flowchart TD
+    Hold["Hold the bubble"] --> Audio["Record speech"]
+    Audio -->|Release| Local["Transcribe locally"]
+    Local --> Guard{"Target still valid?"}
+    Guard -->|Yes| Insert["Try to insert text"]
+    Guard -->|No| Stop["Skip insertion"]
+    Local -->|Cancel| Stop
+```
+
+[VoicePipeline](app/src/main/java/cz/localvoice/app/VoicePipeline.kt) handles audio and recognition. [The accessibility service](app/src/main/java/cz/localvoice/app/VoiceAccessibilityService.kt) checks the [field target](app/src/main/java/cz/localvoice/app/FieldTarget.kt) before writing. If you switched apps, focus the intended field again before retrying.
+
 ## Personalize recognition
 
 - **Dictionary** stores exact spoken → written forms per language and applies them even in Raw mode.
