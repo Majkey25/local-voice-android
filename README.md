@@ -61,6 +61,10 @@ The build writes `app/build/outputs/apk/debug/app-debug.apk`.
 - `docs/RESEARCH.md` records current platform and model decisions.
 - `docs/QA.md` records the checks and known limits.
 
+## Contributing
+
+Anyone can contribute. See [Contributing](CONTRIBUTING.md) for the fork-and-PR process and how to check your change.
+
 ## License
 
 Original project code and documentation are available under the [MIT License](LICENSE). Speech models, voices and dependencies keep their own terms. See [third-party notices](THIRD_PARTY_NOTICES.md).
