@@ -17,9 +17,8 @@ class SpeechGate(
         require(sampleRate > 0 && samples.isNotEmpty()) { "Invalid audio" }
         require(samples.all { it.isFinite() }) { "Invalid audio samples" }
         val frameSize = (sampleRate * FRAME_MS / 1_000).coerceAtLeast(1)
-        val requiredFrames = (minimumSpeechMs + FRAME_MS - 1) / FRAME_MS
+        val requiredSamples = (sampleRate.toLong() * minimumSpeechMs + 999) / 1_000
         var runStart = -1
-        var runFrames = 0
         var speechStart = -1
         var lastActiveEnd = -1
         for (start in samples.indices step frameSize) {
@@ -28,16 +27,10 @@ class SpeechGate(
             for (index in start until end) energy += samples[index] * samples[index]
             if (sqrt(energy / (end - start)) >= minimumRms) {
                 if (runStart < 0) runStart = start
-                runFrames++
-                if (speechStart >= 0) {
-                    lastActiveEnd = end
-                } else if (runFrames >= requiredFrames) {
-                    speechStart = runStart
-                    lastActiveEnd = end
-                }
+                if (speechStart < 0 && end - runStart >= requiredSamples) speechStart = runStart
+                if (speechStart >= 0) lastActiveEnd = end
             } else {
                 runStart = -1
-                runFrames = 0
             }
         }
         require(speechStart >= 0) { "No speech detected" }

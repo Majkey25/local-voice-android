@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.4 - 2026-12-27
+
+### Fixed
+
+- The speech detector no longer counts missing samples in an incomplete final frame toward the 160 ms minimum.
+
 ## 0.4.0 - 2026-08-25
 
 ### Added

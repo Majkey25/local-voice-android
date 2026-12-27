@@ -28,6 +28,24 @@ class SpeechGateTest {
     }
 
     @Test
+    fun partialLastFrameCountsOnlyItsRecordedSamples() {
+        // 100 ms of silence followed by 156 ms of activity in a 4096-sample read.
+        val short = FloatArray(4_096) { if (it < 1_600) 0f else 0.1f }
+        assertFailsWith<IllegalArgumentException> { gate.trim(short, 16_000) }
+
+        val exact = short + FloatArray(64) { 0.1f }
+        assertEquals(exact.size, gate.trim(exact, 16_000).size)
+    }
+
+    @Test
+    fun acceptsPartialFramesThatReachTheConfiguredMinimum() {
+        val custom = SpeechGate(minimumSpeechMs = 145, paddingMs = 0)
+        val samples = FloatArray(1_160) { 0.1f }
+        assertFailsWith<IllegalArgumentException> { custom.trim(samples.copyOf(1_159), 8_000) }
+        assertEquals(samples.size, custom.trim(samples, 8_000).size)
+    }
+
+    @Test
     fun trimsSilenceAroundContiguousSpeech() {
         val samples = FloatArray(32_000)
         for (index in 8_000 until 24_000) {
