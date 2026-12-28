@@ -12,6 +12,8 @@ Start with the [README](README.md) for the applicable setup and distribution. Te
 
 Follow the README’s JDK setup and run `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug`. For dictation changes, use a short made-up phrase and state the model, Android version and observed text.
 
+The Android workflow checks the proposed merge on pull requests. It also runs on pushes to `main` and all tags. To check a branch before opening a PR or while resolving merge conflicts, use **Actions → Android → Run workflow** and select the branch. This requires write access.
+
 ## What to put in the PR
 
 Submit one reviewable change. Explain the problem, link the issue if there is one, and describe the observed result before and after the change. List commands or manual steps and their results, not just “tested.” Name anything you could not verify. Do not mix in unrelated refactors or generated files.
