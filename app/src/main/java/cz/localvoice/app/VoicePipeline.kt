@@ -198,7 +198,7 @@ class WhisperEngine(context: Context, val language: String = UserSettings.load(c
             context.ensureActive()
             val stream = recognizer.createStream()
             try {
-                stream.acceptWaveform(samples.copyOfRange(range.first, range.last + 1), AudioCapture.SAMPLE_RATE)
+                stream.acceptWaveform(samples.audioWindow(range.first, range.last + 1), AudioCapture.SAMPLE_RATE)
                 recognizer.decode(stream)
                 context.ensureActive()
                 recognizer.getResult(stream).text.trim()

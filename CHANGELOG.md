@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.5 - 2026-12-28
+
+### Changed
+
+- Dictation and calibration reuse the recording when trimming or recognition needs the entire buffer. Shorter windows still contain only the selected audio.
+
 ## 0.4.4 - 2026-12-27
 
 ### Fixed
