@@ -55,7 +55,7 @@ kotlin {
 
 dependencies {
     implementation(files("libs/sherpa-onnx-1.13.8.aar"))
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.1")
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.21.0")
 
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.activity:activity-compose:1.13.0")
